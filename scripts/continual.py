@@ -36,6 +36,14 @@ Design decisions (documented here because they change results):
   * Each stage starts a fresh learning-rate schedule; only the optimizer's per-parameter state
     (Adam moments) is carried over (warm_start.py).
 
+Testing the critic push (FlowDPG methods):
+  --push_from_round N      no critic push in rounds before N of every stage (round 0 = the offline
+                           training on the new demos); the critic still trains throughout. N = 2
+                           means the critic first trains one full round on the new task's own
+                           rollouts before it may steer the actor. Default 0: push everywhere.
+  --fdpg alpha=0.1         a smaller push (any FlowDPG setting works the same way).
+  Changed settings are added to the run name, so a test never mixes with an earlier run.
+
 Saving GPU time and sharing the GPU:
   --stage0_from <run dir>  reuse stage 0 of a finished run with the same settings (its stage 0 is
                            identical for fixed, fdpg_cold, fdpg_current and fdpg_cumulative). Only
@@ -158,6 +166,8 @@ def main():
     ap.add_argument("--env_batch", type=int, default=10)
     ap.add_argument("--timestep", default="uniform", choices=["uniform", "beta"])
     ap.add_argument("--fdpg", nargs="*", default=[], metavar="KEY=VALUE", help="extra FlowDPG settings")
+    ap.add_argument("--push_from_round", type=int, default=0,
+                    help="FlowDPG: no critic push before this round of each stage (0 = offline round)")
     ap.add_argument("--keep_all", action="store_true", help="keep round checkpoints and merged datasets")
     ap.add_argument("--stage0_from", default=None, help="reuse stage 0 of this finished run directory")
     ap.add_argument("--avoid", default="Mon,Thu,Fri 14:00-17:00",
@@ -175,7 +185,14 @@ def main():
     windows = parse_windows(a.avoid)
     mode, warm, scope = METHODS[a.method]
     order_s = "-".join(map(str, a.order))
-    run_id = f"{a.method}_{a.suite}_o{order_s}_s{a.seed}" + (f"_{a.tag}" if a.tag else "")
+    if a.push_from_round < 0 or a.push_from_round > a.rounds:
+        raise SystemExit("--push_from_round must be between 0 and --rounds")
+    if a.push_from_round and mode != "flowdpg":
+        raise SystemExit("--push_from_round only makes sense for FlowDPG methods")
+    variant = "".join(f"_{kv.replace('=', '')}" for kv in a.fdpg)
+    if a.push_from_round:
+        variant += f"_push{a.push_from_round}"
+    run_id = f"{a.method}_{a.suite}_o{order_s}_s{a.seed}{variant}" + (f"_{a.tag}" if a.tag else "")
     root = Path(a.out or Path(os.environ.get("DATA", ".")) / "continual") / run_id
     py = sys.executable
     dry = a.dry_run
@@ -282,7 +299,7 @@ def main():
         return train_dir / "checkpoints" / f"{steps:06d}" / "pretrained_model"
 
     def train(data: Path, train_dir: Path, steps: int, init: Path | None, n_demo_frames: int,
-              tag: str) -> dict:
+              tag: str, push: bool = True) -> dict:
         """One lerobot-train call. init=None: fresh policy. Otherwise weights AND optimizer state
         come from `init`. Returns time and memory for the manifest."""
         side = train_dir.with_name(train_dir.name + "_cost.json")
@@ -292,6 +309,8 @@ def main():
             shutil.rmtree(train_dir)            # an interrupted run: lerobot refuses an existing dir
         cmd = [py, LAUNCHER, "train", f"--fdpg.mode={mode}", *[f"--fdpg.{kv}" for kv in a.fdpg],
                f"--fdpg.actor_max_index={n_demo_frames}"]
+        if not push:
+            cmd.append("--fdpg.lam_max=0")      # critic still trains, the actor gets no push
         if init is None:
             cmd += POLICY + [f"--policy.timestep_sampling_strategy={a.timestep}"]
         else:
@@ -349,6 +368,16 @@ def main():
     stages = {s["stage"]: s for s in jsonl("stages.jsonl")}
     # Rounds already finished (their checkpoints/data may be cleaned up): never redone.
     rounds_done = {(r["stage"], r["round"]): r for r in jsonl("online.jsonl")}
+    SETTINGS = ["method", "suite", "order", "seed", "offline_steps", "rounds", "online_steps",
+                "collect_episodes", "round_eval_episodes", "target", "eval_episodes", "batch_size",
+                "timestep", "fdpg", "push_from_round"]
+    old_cfg = root / "config.json"
+    if old_cfg.exists():
+        old = json.loads(old_cfg.read_text())
+        diff = [k for k in SETTINGS if old.get(k, ap.get_default(k)) != getattr(a, k)]
+        if diff:
+            raise SystemExit(f"{root} was started with other settings ({', '.join(diff)}); "
+                             f"use --tag to start a separate run")
     if not dry:
         root.mkdir(parents=True, exist_ok=True)
         (root / "config.json").write_text(json.dumps({**vars(a), "run_id": run_id, "fdpg_mode": mode,
@@ -359,8 +388,9 @@ def main():
         """Copy stage 0's records from a finished run with identical stage-0 settings."""
         cfg = json.loads((src / "config.json").read_text())
         same = ["suite", "seed", "offline_steps", "rounds", "online_steps", "collect_episodes",
-                "round_eval_episodes", "target", "eval_episodes", "batch_size", "timestep", "fdpg"]
-        diff = [k for k in same if cfg.get(k) != getattr(a, k)]
+                "round_eval_episodes", "target", "eval_episodes", "batch_size", "timestep", "fdpg",
+                "push_from_round"]
+        diff = [k for k in same if cfg.get(k, ap.get_default(k)) != getattr(a, k)]
         if cfg.get("fdpg_mode") != mode:
             diff.append("fdpg mode")
         if sorted(cfg["order"]) != sorted(a.order) or cfg["order"][0] != a.order[0]:
@@ -440,8 +470,9 @@ def main():
             else:
                 data = dataset(demos, old_rollouts, sdir / "data_r0")
                 tdir = sdir / "train_r0"
-                cost = train(data, tdir, a.offline_steps, init, n_demo, f"s{m}_r0")
-                rinfo = {"round": 0, "data": describe(data), "train_steps": a.offline_steps,
+                push = mode == "flowdpg" and a.push_from_round <= 0
+                cost = train(data, tdir, a.offline_steps, init, n_demo, f"s{m}_r0", push)
+                rinfo = {"round": 0, "push": push, "data": describe(data), "train_steps": a.offline_steps,
                          "ckpt": str(ckpt_of(tdir, a.offline_steps)), **cost}
                 if data.parent == sdir:
                     rm(data)
@@ -473,8 +504,9 @@ def main():
                     cstats = collect(ckpt, task_id, roll, m, r)
                     data = dataset(demos, old_rollouts + new_rollouts, sdir / f"data_r{r}")
                     tdir = sdir / f"train_r{r}"
-                    cost = train(data, tdir, a.online_steps, ckpt, n_demo, f"s{m}_r{r}")
-                    rinfo = {"round": r, **cstats, "rollouts": str(roll), "data": describe(data),
+                    push = mode == "flowdpg" and a.push_from_round <= r
+                    cost = train(data, tdir, a.online_steps, ckpt, n_demo, f"s{m}_r{r}", push)
+                    rinfo = {"round": r, "push": push, **cstats, "rollouts": str(roll), "data": describe(data),
                              "train_steps": a.online_steps, "ckpt": str(ckpt_of(tdir, a.online_steps)),
                              **cost}
                     rm(data)

@@ -228,3 +228,42 @@ def test_reeval_refuses_unfinished_runs(tmp_path):
     r = subprocess.run([sys.executable, str(SCRIPTS / "reeval.py"), "--dry_run", str(run)],
                        capture_output=True, text=True)
     assert r.returncode != 0 and "not finished" in (r.stdout + r.stderr)
+
+
+# ---------------------------------------------------------------- testing the critic push
+def test_push_from_round_turns_the_push_off_before_that_round(tmp_path):
+    cmds = dry("fdpg_cumulative", tmp_path, "--push_from_round", "2", "--rounds", "3")
+    tr = trains(cmds)
+    assert len(tr) == 8                                   # 2 stages x (offline + 3 rounds)
+    for stage in range(2):
+        r0, r1, r2, r3 = tr[4 * stage: 4 * stage + 4]
+        assert "--fdpg.lam_max=0" in r0 and "--fdpg.lam_max=0" in r1
+        assert "--fdpg.lam_max=0" not in r2 and "--fdpg.lam_max=0" not in r3
+    assert all("_push2" in c for c in tr)                 # own run name
+
+
+def test_default_pushes_everywhere_and_keeps_old_run_names(tmp_path):
+    tr = trains(dry("fdpg_cumulative", tmp_path))
+    assert not any("lam_max" in c for c in tr)
+    assert all("fdpg_cumulative_libero_spatial_o3-5_s0/" in c for c in tr if "--output_dir=" in c)
+
+
+def test_fdpg_settings_go_into_the_run_name(tmp_path):
+    tr = trains(dry("fdpg_cumulative", tmp_path, "--fdpg", "alpha=0.1"))
+    assert all("--fdpg.alpha=0.1" in c and "_alpha0.1/" in c for c in tr)
+
+
+def test_push_option_is_refused_for_bc(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError):
+        dry("bc_cumulative", tmp_path, "--push_from_round", "1")
+
+
+def test_a_run_folder_with_other_settings_is_refused(tmp_path):
+    run = tmp_path / "runs" / "fdpg_cumulative_libero_spatial_o3-5_s0"
+    run.mkdir(parents=True)
+    (run / "config.json").write_text(json.dumps({"method": "fdpg_cumulative", "suite": "libero_spatial",
+                                                 "order": [3, 5], "seed": 0, "offline_steps": 20000}))
+    r = subprocess.run([sys.executable, str(SCRIPTS / "continual.py"), "--method", "fdpg_cumulative",
+                        "--order", "3", "5", "--data_root", str(tmp_path / "d"), "--out", str(tmp_path / "runs"),
+                        "--dry_run"], capture_output=True, text=True)
+    assert r.returncode != 0 and "offline_steps" in (r.stdout + r.stderr)
